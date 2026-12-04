@@ -222,7 +222,7 @@ def sanitize_history(raw_history):
 
 @app.route("/")
 def home():
-    return render_template("index.html")
+    return render_template("manager.html")
 
 
 @app.route("/api/gas", methods=["POST"])
