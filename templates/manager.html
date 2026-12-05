@@ -1,454 +1,735 @@
-from datetime import datetime, timezone
-import json
-import os
-import re
-import threading
-import uuid
-import anthropic
-from flask import Flask, jsonify, render_template, request
-from flask_cors import CORS
-from dotenv import load_dotenv
-
-load_dotenv()
-
-app = Flask(__name__)
-CORS(app)
-
-order_gas = {
-    "pro-gas": "available",
-    "men-gas": "available",
-    "africa-gas": "available",
-    "watu-gas": "available",
-}
-
-gas_refil_price_and_full_set = {
-    "pro-gas": {"refil": 1400, "full-set": 1900},
-    "men-gas": {"refil": 1300, "full-set": 1700},
-    "africa-gas": {"refil": 1200, "full-set": 1500},
-    "watu-gas": {"refil": 1000, "full-set": 1400},
-}
-
-PACKAGE_ALIASES = {
-    "refil": "refil",
-    "refill": "refil",
-    "full-set": "full-set",
-    "full set": "full-set",
-    "fullset": "full-set",
-}
-
-VALID_TICKET_STATUSES = ("Pending", "Dispatched", "Delivered", "Cancelled")
-
-tickets = []
-tickets_lock = threading.Lock()
-conversations = {}
-conversations_lock = threading.Lock()
-
-
-def get_anthropic_client():
-    api_key = (os.getenv("ANTHROPIC_API_KEY") or "").strip()
-    if not api_key:
-        return None
-    return anthropic.Anthropic(api_key=api_key)
-
-
-def normalize_gas_name(gas_name):
-    raw = str(gas_name or "").strip().lower()
-    if not raw:
-        return ""
-    slug = re.sub(r"[\s_]+", "-", raw)
-    if slug in order_gas:
-        return slug
-    if slug.endswith("gas") and not slug.endswith("-gas"):
-        hyphenated = f"{slug[:-3]}-gas"
-        if hyphenated in order_gas:
-            return hyphenated
-    with_suffix = f"{slug}-gas"
-    if with_suffix in order_gas:
-        return with_suffix
-    return slug
-
-
-def normalize_package_type(package_type):
-    raw = re.sub(r"\s+", " ", str(package_type or "").strip().lower())
-    return PACKAGE_ALIASES.get(raw, raw)
-
-
-def check_order_gas(gas_name):
-    real_gas = normalize_gas_name(gas_name)
-    if real_gas in order_gas and order_gas[real_gas] == "available":
-        return f"{real_gas} is available. Would you like a refil or full-set?"
-    if real_gas in order_gas:
-        return f"{real_gas} is currently {order_gas[real_gas]}."
-    available = ", ".join(k for k, v in order_gas.items() if v == "available")
-    return f"Ordered gas not available. Available options: {available}."
-
-
-def gas_refil_price_and_full_set_info(gas_name):
-    check_gas = normalize_gas_name(gas_name)
-    if check_gas in gas_refil_price_and_full_set:
-        prices = gas_refil_price_and_full_set[check_gas]
-        return (
-            f"{check_gas} prices — refil: KES {prices['refil']}, "
-            f"full-set: KES {prices['full-set']}"
-        )
-    return "Ordered gas unavailable"
-
-
-def create_ticket(gas_name, package_type, phone, location):
-    key = normalize_gas_name(gas_name)
-    pkg = normalize_package_type(package_type)
-    clean_phone = str(phone or "").strip()
-    clean_location = str(location or "").strip()
-
-    if key not in gas_refil_price_and_full_set or order_gas.get(key) != "available":
-        return {"error": "Invalid or unavailable gas brand"}
-    if pkg not in ("refil", "full-set"):
-        return {"error": "Invalid package type. Choose 'refil' or 'full-set'"}
-    if not clean_phone:
-        return {"error": "Phone number is required"}
-    if not clean_location:
-        return {"error": "Delivery location is required"}
-
-    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-    ticket = {
-        "ticket_id": f"TKT-{uuid.uuid4().hex[:6].upper()}",
-        "gas_name": key,
-        "package_type": pkg,
-        "price": gas_refil_price_and_full_set[key][pkg],
-        "phone": clean_phone,
-        "location": clean_location,
-        "status": "Pending",
-        "rider": "",
-        "created_at": now_iso,
-        "updated_at": now_iso,
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Osongo Gas Deliveries — Manager Dispatch Portal</title>
+  <style>
+    :root {
+      --bg: #f1f5f9;
+      --surface: #ffffff;
+      --surface-alt: #f8fafc;
+      --ink: #0f172a;
+      --ink-secondary: #475569;
+      --ink-muted: #64748b;
+      --border: #e2e8f0;
+      --brand: #ea580c;
+      --brand-dark: #c2410c;
+      --pending-bg: #fef9c3;
+      --pending-text: #854d0e;
+      --pending-border: #fde047;
+      --dispatch-bg: #dbeafe;
+      --dispatch-text: #1e40af;
+      --dispatch-border: #93c5fd;
+      --done-bg: #dcfce7;
+      --done-text: #166534;
+      --done-border: #86efac;
+      --cancel-bg: #fee2e2;
+      --cancel-text: #991b1b;
+      --cancel-border: #fca5a5;
     }
-    with tickets_lock:
-        tickets.append(ticket)
-    return ticket
 
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--ink);
+      line-height: 1.5;
+    }
 
-tools = [
-    {
-        "name": "check_order_gas",
-        "description": "Check if the ordered gas is available",
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "gas_name": {
-                    "type": "string",
-                    "description": "Gas name such as pro-gas, men-gas, africa-gas, watu-gas",
-                }
-            },
-            "required": ["gas_name"],
-        },
-    },
-    {
-        "name": "gas_refil_price_and_full_set_info",
-        "description": "Check the gas refil price and full-set price of the ordered gas",
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "gas_name": {
-                    "type": "string",
-                    "description": "Gas name such as pro-gas, men-gas, africa-gas, watu-gas",
-                }
-            },
-            "required": ["gas_name"],
-        },
-    },
-    {
-        "name": "create_ticket",
-        "description": "Save an order ticket once gas_name, package_type, phone, and location are all provided by the customer",
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "gas_name": {
-                    "type": "string",
-                    "description": "Gas brand: pro-gas, men-gas, africa-gas, or watu-gas",
-                },
-                "package_type": {
-                    "type": "string",
-                    "enum": ["refil", "full-set"],
-                    "description": "Either 'refil' or 'full-set'",
-                },
-                "phone": {"type": "string", "description": "Customer phone number"},
-                "location": {"type": "string", "description": "Customer delivery location"},
-            },
-            "required": ["gas_name", "package_type", "phone", "location"],
-        },
-    },
-]
+    .topbar {
+      background: #0f172a;
+      color: #fff;
+      padding: 16px 24px;
+      border-bottom: 1px solid #1e293b;
+      position: sticky;
+      top: 0;
+      z-index: 30;
+    }
+    .topbar-inner {
+      max-width: 1240px;
+      margin: 0 auto;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 14px;
+    }
+    .title-wrap {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .badge-live {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 0.75rem;
+      font-weight: 700;
+      background: rgba(34, 197, 94, 0.16);
+      color: #4ade80;
+      border: 1px solid rgba(74, 222, 128, 0.35);
+      padding: 4px 10px;
+      border-radius: 999px;
+    }
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: #4ade80;
+    }
 
-system_prompt = (
-    "You are a warm, helpful assistant for Osongo Gas Refill. "
-    "Available gas brands are pro-gas, men-gas, africa-gas, and watu-gas. "
-    "Help customers check gas availability, share refil and full-set prices, "
-    "collect their gas choice, refil/full-set option, phone number, and delivery location, "
-    "and call create_ticket only when all four details have been clearly provided."
-)
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 8px 14px;
+      border-radius: 8px;
+      font-size: 0.84rem;
+      font-weight: 600;
+      font-family: inherit;
+      cursor: pointer;
+      border: 1px solid transparent;
+      text-decoration: none;
+      transition: all 0.15s ease;
+      white-space: nowrap;
+    }
+    .btn-store {
+      background: rgba(255,255,255,0.1);
+      color: #fff;
+      border-color: rgba(255,255,255,0.2);
+    }
+    .btn-store:hover { background: rgba(255,255,255,0.18); }
 
+    .btn-dispatch {
+      background: #2563eb;
+      color: #fff;
+    }
+    .btn-dispatch:hover { background: #1d4ed8; }
 
-def execute_tool(name, args):
-    args = args or {}
-    if name == "check_order_gas":
-        return check_order_gas(args.get("gas_name", ""))
-    if name == "gas_refil_price_and_full_set_info":
-        return gas_refil_price_and_full_set_info(args.get("gas_name", ""))
-    if name == "create_ticket":
-        result = create_ticket(
-            args.get("gas_name", ""),
-            args.get("package_type", ""),
-            args.get("phone", ""),
-            args.get("location", ""),
-        )
-        return json.dumps(result)
-    return json.dumps({"error": f"Unknown tool: {name}"})
+    .btn-deliver {
+      background: #16a34a;
+      color: #fff;
+    }
+    .btn-deliver:hover { background: #15803d; }
 
+    .btn-remove {
+      background: #fff;
+      color: #dc2626;
+      border-color: #fecaca;
+    }
+    .btn-remove:hover { background: #fef2f2; }
 
-def sanitize_history(raw_history):
-    cleaned = []
-    if not isinstance(raw_history, list):
-        return cleaned
-    for item in raw_history[-20:]:
-        if not isinstance(item, dict):
-            continue
-        role = item.get("role")
-        content = item.get("content")
-        if role in ("user", "assistant") and isinstance(content, str) and content.strip():
-            if cleaned and cleaned[-1]["role"] == role:
-                cleaned[-1]["content"] += f"\n{content.strip()}"
-            else:
-                cleaned.append({"role": role, "content": content.strip()})
-    if cleaned and cleaned[0]["role"] != "user":
-        cleaned = cleaned[1:]
-    return cleaned
+    .container {
+      max-width: 1240px;
+      margin: 0 auto;
+      padding: 24px 20px 60px;
+    }
 
+    /* KPI Summary Cards */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 16px;
+      margin-bottom: 24px;
+    }
+    .kpi-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 18px 20px;
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+    }
+    .kpi-label {
+      font-size: 0.78rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--ink-muted);
+      margin-bottom: 6px;
+    }
+    .kpi-value {
+      font-size: 1.75rem;
+      font-weight: 800;
+      font-variant-numeric: tabular-nums;
+      color: var(--ink);
+    }
+    .kpi-sub {
+      font-size: 0.78rem;
+      color: var(--ink-muted);
+      margin-top: 2px;
+    }
 
-@app.route("/")
-def home():
-    return render_template("index.html")
+    /* Stock Controller Strip */
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 18px 20px;
+      margin-bottom: 24px;
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+    }
+    .panel-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+    .panel-head h2 {
+      font-size: 1.05rem;
+      font-weight: 800;
+    }
+    .stock-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 12px;
+    }
+    .stock-item {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      background: var(--surface-alt);
+    }
+    .stock-item strong {
+      text-transform: uppercase;
+      font-size: 0.86rem;
+    }
+    .stock-toggle {
+      padding: 5px 10px;
+      border-radius: 999px;
+      font-size: 0.75rem;
+      font-weight: 700;
+      cursor: pointer;
+      border: 1px solid transparent;
+    }
+    .stock-toggle.in {
+      background: var(--done-bg);
+      color: var(--done-text);
+      border-color: var(--done-border);
+    }
+    .stock-toggle.out {
+      background: var(--cancel-bg);
+      color: var(--cancel-text);
+      border-color: var(--cancel-border);
+    }
 
+    /* Filter Tabs & Search */
+    .controls-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    .tabs {
+      display: inline-flex;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 4px;
+      gap: 4px;
+      flex-wrap: wrap;
+    }
+    .tab-btn {
+      border: none;
+      background: transparent;
+      padding: 7px 13px;
+      border-radius: 7px;
+      font-size: 0.83rem;
+      font-weight: 700;
+      color: var(--ink-secondary);
+      cursor: pointer;
+      font-family: inherit;
+    }
+    .tab-btn.active {
+      background: var(--surface);
+      color: var(--ink);
+      box-shadow: 0 1px 2px rgba(0,0,0,0.06);
+    }
+    .search-box {
+      padding: 8px 12px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      font-size: 0.86rem;
+      min-width: 240px;
+      font-family: inherit;
+    }
 
-@app.route("/manager")
-@app.route("/admin")
-def manager_portal():
-    return render_template("manager.html")
+    /* Tickets Table */
+    .table-wrap {
+      overflow-x: auto;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      text-align: left;
+      font-size: 0.88rem;
+    }
+    th {
+      background: var(--surface-alt);
+      color: var(--ink-secondary);
+      font-size: 0.75rem;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      padding: 12px 14px;
+      border-bottom: 1px solid var(--border);
+    }
+    td {
+      padding: 14px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: middle;
+    }
+    tr:last-child td { border-bottom: none; }
+    tr.delivered-row td {
+      background: #fafafa;
+      opacity: 0.82;
+    }
 
+    .ticket-code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-weight: 800;
+      color: var(--brand-dark);
+      font-size: 0.86rem;
+    }
+    .status-pill {
+      display: inline-block;
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-size: 0.74rem;
+      font-weight: 800;
+      border: 1px solid transparent;
+    }
+    .status-Pending { background: var(--pending-bg); color: var(--pending-text); border-color: var(--pending-border); }
+    .status-Dispatched { background: var(--dispatch-bg); color: var(--dispatch-text); border-color: var(--dispatch-border); }
+    .status-Delivered { background: var(--done-bg); color: var(--done-text); border-color: var(--done-border); }
+    .status-Cancelled { background: var(--cancel-bg); color: var(--cancel-text); border-color: var(--cancel-border); }
 
-@app.route("/api/gas", methods=["POST"])
-def api_gas():
-    data = request.get_json(silent=True)
-    if not isinstance(data, dict):
-        data = {}
+    .rider-input {
+      padding: 6px 9px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font-size: 0.8rem;
+      width: 135px;
+      font-family: inherit;
+    }
+    .action-group {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
 
-    raw_message = data.get("message")
-    customer_question = raw_message.strip() if isinstance(raw_message, str) else ""
-    if not customer_question:
-        return jsonify({"error": "Message is required"}), 400
+    .empty-box {
+      text-align: center;
+      padding: 44px 20px;
+      color: var(--ink-muted);
+    }
 
-    client = get_anthropic_client()
-    if client is None:
-        return (
-            jsonify(
-                {
-                    "error": (
-                        "ANTHROPIC_API_KEY is not configured. "
-                        "Add ANTHROPIC_API_KEY to your .env file or environment."
-                    )
-                }
-            ),
-            503,
-        )
+    @media (max-width: 900px) {
+      .kpi-grid, .stock-grid {
+        grid-template-columns: repeat(2, 1fr);
+      }
+    }
+    @media (max-width: 520px) {
+      .kpi-grid, .stock-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+  </style>
+</head>
+<body>
 
-    session_id = str(data.get("session_id") or "").strip()
-    if session_id:
-        with conversations_lock:
-            history = list(conversations.get(session_id, []))
-    else:
-        history = sanitize_history(data.get("history"))
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="title-wrap">
+        <svg width="32" height="32" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" style="flex-shrink: 0;">
+          <defs>
+            <linearGradient id="mgrFlameOuter" x1="16" y1="2" x2="16" y2="30" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#fb923c"/>
+              <stop offset="55%" stop-color="#ea580c"/>
+              <stop offset="100%" stop-color="#b91c1c"/>
+            </linearGradient>
+            <linearGradient id="mgrFlameInner" x1="16" y1="11" x2="16" y2="29" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#fef08a"/>
+              <stop offset="65%" stop-color="#facc15"/>
+              <stop offset="100%" stop-color="#f97316"/>
+            </linearGradient>
+          </defs>
+          <path d="M17.2 2.2C17.6 6.8 21.8 9.7 23.9 13.6C25.5 16.5 26 19.8 24.7 23.1C23.1 27.1 19.3 29.8 15.2 29.8C10.4 29.8 6.5 26.3 6.1 21.3C5.8 17.6 7.7 14.3 10.1 11.8C9.8 14.2 11.1 15.8 12.4 16.3C11.3 12.1 13.4 6.4 17.2 2.2Z" fill="url(#mgrFlameOuter)"/>
+          <path d="M16.1 12.2C17.4 14.8 19.9 16.5 20.5 19.5C21.1 22.8 18.8 26.2 15.5 26.2C12.5 26.2 10.6 23.8 11.1 20.8C11.5 18.6 13.6 17.1 14.6 15.1C14.8 16.6 15.6 17.3 16.3 17.4C15.7 15.7 15.6 13.9 16.1 12.2Z" fill="url(#mgrFlameInner)"/>
+        </svg>
+        <div>
+          <h1 style="font-size: 1.18rem; font-weight: 800;">Osongo Gas Deliveries — Manager &amp; Dispatch Controller</h1>
+          <div style="font-size: 0.78rem; color: #94a3b8;">Receive incoming customer tickets, assign riders, confirm deliveries &amp; clear completed orders</div>
+        </div>
+      </div>
+      <div style="display: flex; align-items: center; gap: 10px;">
+        <span class="badge-live"><span class="dot"></span> Auto-Sync Every 4s</span>
+        <a href="/" class="btn btn-store">← View Customer Store</a>
+      </div>
+    </div>
+  </header>
 
-    if history and history[-1]["role"] == "user":
-        history[-1] = {
-            "role": "user",
-            "content": f"{history[-1]['content']}\n{customer_question}",
+  <main class="container">
+    <!-- KPI Row -->
+    <section class="kpi-grid">
+      <div class="kpi-card">
+        <div class="kpi-label">New / Pending</div>
+        <div class="kpi-value" id="kpiPending">0</div>
+        <div class="kpi-sub">Waiting for rider dispatch</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Out for Delivery</div>
+        <div class="kpi-value" id="kpiDispatched">0</div>
+        <div class="kpi-sub">Rider on the way</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Delivered (Confirmed ✓)</div>
+        <div class="kpi-value" id="kpiDelivered">0</div>
+        <div class="kpi-sub">Completed orders</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Active Revenue</div>
+        <div class="kpi-value" id="kpiRevenue">KES 0</div>
+        <div class="kpi-sub">Excluding cancelled tickets</div>
+      </div>
+    </section>
+
+    <!-- Inventory Availability Controller -->
+    <section class="panel">
+      <div class="panel-head">
+        <div>
+          <h2>Cylinder Stock Switchboard</h2>
+          <span style="font-size: 0.8rem; color: var(--ink-muted);">Click a brand's badge to toggle In Stock / Out of Stock on the customer storefront &amp; AI assistant</span>
+        </div>
+      </div>
+      <div class="stock-grid" id="stockGrid"></div>
+    </section>
+
+    <!-- Incoming Tickets Control Table -->
+    <section class="panel">
+      <div class="controls-row">
+        <div class="tabs" id="statusTabs">
+          <button type="button" class="tab-btn active" data-filter="ALL">All Tickets</button>
+          <button type="button" class="tab-btn" data-filter="Pending">Pending</button>
+          <button type="button" class="tab-btn" data-filter="Dispatched">Dispatched</button>
+          <button type="button" class="tab-btn" data-filter="Delivered">Delivered ✓</button>
+        </div>
+
+        <div style="display: flex; gap: 8px; align-items: center;">
+          <input type="search" id="ticketSearch" class="search-box" placeholder="Search Ticket ID, phone, location..." />
+          <button type="button" class="btn btn-remove" id="clearDeliveredBtn" title="Remove all delivered tickets from list">
+            Clear Delivered
+          </button>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Ticket ID</th>
+              <th>Order Item</th>
+              <th>Amount</th>
+              <th>Customer Phone</th>
+              <th>Delivery Location</th>
+              <th>Rider Name</th>
+              <th>Status</th>
+              <th>Manager Actions</th>
+            </tr>
+          </thead>
+          <tbody id="ticketsBody"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const PIN_REQUIRED = {{ "true" if pin_required else "false" }};
+    let managerPin = sessionStorage.getItem("osongo_manager_pin") || "";
+    let allTickets = [];
+    let currentFilter = "ALL";
+    let searchQuery = "";
+
+    function getAuthHeaders() {
+      const headers = { "Content-Type": "application/json" };
+      if (PIN_REQUIRED) {
+        if (!managerPin) {
+          managerPin = prompt("Enter Manager PIN:") || "";
+          sessionStorage.setItem("osongo_manager_pin", managerPin);
         }
-        messages = history
-    else:
-        messages = history + [{"role": "user", "content": customer_question}]
+        headers["X-Manager-Pin"] = managerPin;
+      }
+      return headers;
+    }
 
-    created_tickets = []
-    max_tool_rounds = 5
+    function formatKES(n) {
+      return "KES " + Number(n || 0).toLocaleString("en-KE");
+    }
 
-    try:
-        response = None
-        for _ in range(max_tool_rounds):
-            response = client.messages.create(
-                model="claude-haiku-4-5",
-                max_tokens=512,
-                system=system_prompt,
-                tools=tools,
-                messages=messages,
-            )
+    function escapeHtml(str) {
+      return String(str ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
 
-            if response.stop_reason != "tool_use":
-                break
+    async function loadStock() {
+      try {
+        const res = await fetch("/api/catalog");
+        if (!res.ok) return;
+        const catalog = await res.json();
+        const grid = document.getElementById("stockGrid");
+        grid.innerHTML = catalog.map(item => {
+          const isAvail = item.status === "available";
+          return `
+            <div class="stock-item">
+              <div>
+                <strong>${escapeHtml(item.id)}</strong>
+                <div style="font-size: 0.75rem; color: var(--ink-muted);">Refil ${formatKES(item.refil_price)}</div>
+              </div>
+              <button
+                type="button"
+                class="stock-toggle ${isAvail ? "in" : "out"}"
+                data-toggle-gas="${escapeHtml(item.id)}"
+                data-next-status="${isAvail ? "out of stock" : "available"}"
+              >
+                ${isAvail ? "● Available" : "✕ Out of Stock"}
+              </button>
+            </div>
+          `;
+        }).join("");
 
-            tool_results = []
-            for block in response.content:
-                if block.type == "tool_use":
-                    result_str = execute_tool(block.name, block.input)
-                    if block.name == "create_ticket":
-                        try:
-                            parsed = json.loads(result_str)
-                            if "ticket_id" in parsed:
-                                created_tickets.append(parsed)
-                        except ValueError:
-                            pass
-                    tool_results.append(
-                        {
-                            "type": "tool_result",
-                            "tool_use_id": block.id,
-                            "content": result_str,
-                        }
-                    )
+        grid.querySelectorAll("[data-toggle-gas]").forEach(btn => {
+          btn.addEventListener("click", async () => {
+            const gas = btn.getAttribute("data-toggle-gas");
+            const nextStatus = btn.getAttribute("data-next-status");
+            const r = await fetch(`/api/catalog/${encodeURIComponent(gas)}`, {
+              method: "PATCH",
+              headers: getAuthHeaders(),
+              body: JSON.stringify({ status: nextStatus })
+            });
+            if (r.status === 401) {
+              managerPin = "";
+              sessionStorage.removeItem("osongo_manager_pin");
+              alert("Invalid Manager PIN.");
+            }
+            loadStock();
+          });
+        });
+      } catch (err) {
+        console.error(err);
+      }
+    }
 
-            messages.append({"role": "assistant", "content": response.content})
-            messages.append({"role": "user", "content": tool_results})
-
-        reply = "".join(
-            b.text for b in (response.content if response else []) if getattr(b, "type", "") == "text"
-        ).strip()
-
-        if not reply and created_tickets:
-            t = created_tickets[-1]
-            reply = (
-                f"Your order ticket {t['ticket_id']} for {t['gas_name']} ({t['package_type']}) "
-                f"at KES {t['price']} has been created and is {t['status']}."
-            )
-
-        if session_id and reply:
-            with conversations_lock:
-                stored = conversations.get(session_id, [])
-                stored.append({"role": "user", "content": customer_question})
-                stored.append({"role": "assistant", "content": reply})
-                conversations[session_id] = stored[-20:]
-
-        payload = {"reply": reply}
-        if created_tickets:
-            payload["tickets"] = created_tickets
-        if session_id:
-            payload["session_id"] = session_id
-        return jsonify(payload)
-
-    except anthropic.AuthenticationError:
-        return jsonify({"error": "Invalid ANTHROPIC_API_KEY."}), 401
-    except anthropic.RateLimitError:
-        return jsonify({"error": "Rate limit reached. Please try again shortly."}), 429
-    except anthropic.APIError as exc:
-        return jsonify({"error": f"AI service error: {exc.message}"}), 502
-
-
-@app.route("/api/catalog", methods=["GET"])
-def api_catalog():
-    catalog = [
-        {
-            "id": key,
-            "status": order_gas.get(key, "unavailable"),
-            "refil_price": prices["refil"],
-            "full_set_price": prices["full-set"],
+    async function loadTickets() {
+      try {
+        // Don't overwrite input while manager is typing a rider's name
+        if (document.activeElement && document.activeElement.classList.contains("rider-input")) {
+          return;
         }
-        for key, prices in gas_refil_price_and_full_set.items()
-    ]
-    return jsonify(catalog)
+        const res = await fetch("/api/tickets");
+        if (!res.ok) return;
+        allTickets = await res.json();
+        updateKPIs();
+        renderTable();
+      } catch (err) {
+        console.error(err);
+      }
+    }
 
+    function updateKPIs() {
+      const pending = allTickets.filter(t => t.status === "Pending").length;
+      const dispatched = allTickets.filter(t => t.status === "Dispatched").length;
+      const delivered = allTickets.filter(t => t.status === "Delivered").length;
+      const revenue = allTickets
+        .filter(t => t.status !== "Cancelled")
+        .reduce((sum, t) => sum + Number(t.price || 0), 0);
 
-@app.route("/api/catalog/<gas_name>", methods=["PATCH"])
-def api_update_catalog_stock(gas_name):
-    key = normalize_gas_name(gas_name)
-    if key not in order_gas:
-        return jsonify({"error": "Unknown gas brand"}), 404
+      document.getElementById("kpiPending").textContent = pending;
+      document.getElementById("kpiDispatched").textContent = dispatched;
+      document.getElementById("kpiDelivered").textContent = delivered;
+      document.getElementById("kpiRevenue").textContent = formatKES(revenue);
+    }
 
-    data = request.get_json(silent=True)
-    if not isinstance(data, dict):
-        data = {}
+    function renderTable() {
+      const tbody = document.getElementById("ticketsBody");
+      let filtered = allTickets.slice().reverse();
 
-    new_status = str(data.get("status") or "").strip().lower()
-    if new_status not in ("available", "out of stock"):
-        return jsonify({"error": "Status must be 'available' or 'out of stock'"}), 400
+      if (currentFilter !== "ALL") {
+        filtered = filtered.filter(t => t.status === currentFilter);
+      }
+      if (searchQuery) {
+        const q = searchQuery.toLowerCase();
+        filtered = filtered.filter(t =>
+          [t.ticket_id, t.gas_name, t.package_type, t.phone, t.location, t.rider, t.status]
+            .join(" ")
+            .toLowerCase()
+            .includes(q)
+        );
+      }
 
-    order_gas[key] = new_status
-    return jsonify({"id": key, "status": order_gas[key]})
+      if (!filtered.length) {
+        tbody.innerHTML = `
+          <tr>
+            <td colspan="8" class="empty-box">
+              No tickets in this view right now. New customer orders appear here automatically!
+            </td>
+          </tr>
+        `;
+        return;
+      }
 
+      tbody.innerHTML = filtered.map(t => {
+        const isDelivered = t.status === "Delivered";
+        const isPending = t.status === "Pending";
+        return `
+          <tr class="${isDelivered ? "delivered-row" : ""}">
+            <td>
+              <div class="ticket-code">${escapeHtml(t.ticket_id)}</div>
+              <div style="font-size: 0.72rem; color: var(--ink-muted);">${escapeHtml(t.created_at || "")}</div>
+            </td>
+            <td>
+              <strong style="text-transform: uppercase;">${escapeHtml(t.gas_name)}</strong>
+              <div style="font-size: 0.78rem; color: var(--ink-secondary);">${t.package_type === "refil" ? "Gas Refill" : "Complete Full-Set"}</div>
+            </td>
+            <td><strong>${formatKES(t.price)}</strong></td>
+            <td>
+              <a href="tel:${escapeHtml(t.phone)}" style="color: var(--ink); font-weight: 700; text-decoration: none;">
+                ${escapeHtml(t.phone)}
+              </a>
+            </td>
+            <td>${escapeHtml(t.location)}</td>
+            <td>
+              <input
+                type="text"
+                class="rider-input"
+                placeholder="Assign rider..."
+                value="${escapeHtml(t.rider || "")}"
+                data-rider-for="${escapeHtml(t.ticket_id)}"
+              />
+            </td>
+            <td>
+              <span class="status-pill status-${escapeHtml(t.status)}">
+                ${t.status === "Delivered" ? "✓ Delivered" : escapeHtml(t.status)}
+              </span>
+            </td>
+            <td>
+              <div class="action-group">
+                ${isPending ? `
+                  <button type="button" class="btn btn-dispatch" data-action="dispatch" data-id="${escapeHtml(t.ticket_id)}">
+                    🛵 Dispatch Rider
+                  </button>
+                ` : ""}
+                ${!isDelivered ? `
+                  <button type="button" class="btn btn-deliver" data-action="deliver" data-id="${escapeHtml(t.ticket_id)}">
+                    ✓ Confirm Delivered
+                  </button>
+                ` : ""}
+                <button type="button" class="btn btn-remove" data-action="delete" data-id="${escapeHtml(t.ticket_id)}" title="Dismiss / Remove ticket">
+                  ✕ Remove
+                </button>
+              </div>
+            </td>
+          </tr>
+        `;
+      }).join("");
 
-@app.route("/api/ticket", methods=["POST"])
-def api_create_ticket():
-    data = request.get_json(silent=True)
-    if not isinstance(data, dict):
-        data = {}
+      tbody.querySelectorAll("[data-rider-for]").forEach(input => {
+        input.addEventListener("change", async () => {
+          const id = input.getAttribute("data-rider-for");
+          await updateTicket(id, { rider: input.value });
+        });
+      });
 
-    ticket = create_ticket(
-        data.get("gas_name", ""),
-        data.get("package_type", ""),
-        data.get("phone", ""),
-        data.get("location", ""),
-    )
-    if "error" in ticket:
-        return jsonify(ticket), 400
-    return jsonify(ticket), 201
+      tbody.querySelectorAll("[data-action]").forEach(btn => {
+        btn.addEventListener("click", async () => {
+          const id = btn.getAttribute("data-id");
+          const action = btn.getAttribute("data-action");
+          const riderEl = tbody.querySelector(`[data-rider-for="${id}"]`);
+          const riderName = riderEl ? riderEl.value.trim() : "";
 
+          if (action === "dispatch") {
+            await updateTicket(id, { status: "Dispatched", rider: riderName });
+          } else if (action === "deliver") {
+            await updateTicket(id, { status: "Delivered", rider: riderName });
+          } else if (action === "delete") {
+            await deleteTicket(id);
+          }
+        });
+      });
+    }
 
-@app.route("/api/tickets", methods=["GET"])
-def api_get_tickets():
-    with tickets_lock:
-        return jsonify(list(tickets))
+    async function updateTicket(ticketId, payload) {
+      const r = await fetch(`/api/ticket/${encodeURIComponent(ticketId)}`, {
+        method: "PATCH",
+        headers: getAuthHeaders(),
+        body: JSON.stringify(payload)
+      });
+      if (r.status === 401) {
+        managerPin = "";
+        sessionStorage.removeItem("osongo_manager_pin");
+        alert("Invalid Manager PIN.");
+        return;
+      }
+      await loadTickets();
+    }
 
+    async function deleteTicket(ticketId) {
+      const r = await fetch(`/api/ticket/${encodeURIComponent(ticketId)}`, {
+        method: "DELETE",
+        headers: getAuthHeaders()
+      });
+      if (r.status === 401) {
+        managerPin = "";
+        sessionStorage.removeItem("osongo_manager_pin");
+        alert("Invalid Manager PIN.");
+        return;
+      }
+      await loadTickets();
+    }
 
-@app.route("/api/ticket/<ticket_id>", methods=["PATCH"])
-def api_update_ticket(ticket_id):
-    clean_id = str(ticket_id or "").strip().upper()
-    data = request.get_json(silent=True)
-    if not isinstance(data, dict):
-        data = {}
+    document.querySelectorAll("#statusTabs .tab-btn").forEach(btn => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("#statusTabs .tab-btn").forEach(b => b.classList.remove("active"));
+        btn.classList.add("active");
+        currentFilter = btn.getAttribute("data-filter");
+        renderTable();
+      });
+    });
 
-    new_status = data.get("status")
-    rider = data.get("rider")
+    document.getElementById("ticketSearch").addEventListener("input", (e) => {
+      searchQuery = e.target.value.trim();
+      renderTable();
+    });
 
-    if new_status is not None and new_status not in VALID_TICKET_STATUSES:
-        return (
-            jsonify(
-                {
-                    "error": f"Invalid status. Allowed: {', '.join(VALID_TICKET_STATUSES)}"
-                }
-            ),
-            400,
-        )
+    document.getElementById("clearDeliveredBtn").addEventListener("click", async () => {
+      const deliveredList = allTickets.filter(t => t.status === "Delivered");
+      for (const t of deliveredList) {
+        const r = await fetch(`/api/ticket/${encodeURIComponent(t.ticket_id)}`, {
+          method: "DELETE",
+          headers: getAuthHeaders()
+        });
+        if (r.status === 401) {
+          managerPin = "";
+          sessionStorage.removeItem("osongo_manager_pin");
+          alert("Invalid Manager PIN.");
+          break;
+        }
+      }
+      await loadTickets();
+    });
 
-    with tickets_lock:
-        for ticket in tickets:
-            if ticket["ticket_id"] == clean_id:
-                if new_status is not None:
-                    ticket["status"] = new_status
-                if isinstance(rider, str):
-                    ticket["rider"] = rider.strip()
-                ticket["updated_at"] = datetime.now(timezone.utc).strftime(
-                    "%Y-%m-%d %H:%M:%S UTC"
-                )
-                return jsonify(dict(ticket))
-
-    return jsonify({"error": "Ticket not found"}), 404
-
-
-@app.route("/api/ticket/<ticket_id>", methods=["DELETE"])
-def api_delete_ticket(ticket_id):
-    clean_id = str(ticket_id or "").strip().upper()
-    with tickets_lock:
-        for idx, ticket in enumerate(tickets):
-            if ticket["ticket_id"] == clean_id:
-                removed = tickets.pop(idx)
-                return jsonify({"deleted": removed["ticket_id"]})
-    return jsonify({"error": "Ticket not found"}), 404
-
-
-if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 5000))
-    app.run(host="0.0.0.0", port=port)
+    loadStock();
+    loadTickets();
+    setInterval(loadTickets, 4000);
+  </script>
+<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a654b3262b4b3e9b',t:'MTc5NjQ5MDk5OA=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a654b3262b4b3e9b',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script></body>
+</html>
