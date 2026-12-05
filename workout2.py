@@ -310,7 +310,6 @@ system_prompt = (
     "Help customers check gas availability, share refil and full-set prices, "
     "collect their gas choice, refil/full-set option, phone number, and delivery location, "
     "and call create_ticket only when all four details have been clearly provided."
-    "any question that is above your capacity say, please contact supplier via whatsapp or call via line ;0741756028"
 )
 
 
@@ -338,7 +337,7 @@ def sanitize_history(raw_history):
     for item in raw_history[-20:]:
         if not isinstance(item, dict):
             continue
-        role = item.get("role"),
+        role = item.get("role")
         content = item.get("content")
         if role in ("user", "assistant") and isinstance(content, str) and content.strip():
             if cleaned and cleaned[-1]["role"] == role:
