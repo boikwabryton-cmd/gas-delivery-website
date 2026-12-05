@@ -1,6 +1,8 @@
+from datetime import datetime, timezone
 import json
 import os
 import re
+import sqlite3
 import threading
 import uuid
 import anthropic
@@ -13,18 +15,24 @@ load_dotenv()
 app = Flask(__name__)
 CORS(app)
 
-order_gas = {
+DB_PATH = os.environ.get(
+    "OSONGO_DB_PATH",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "osongo_gas.db"),
+)
+
+DEFAULT_ORDER_GAS = {
     "pro-gas": "available",
     "men-gas": "available",
     "africa-gas": "available",
     "watu-gas": "available",
 }
 
+# Refill prices ranging from KES 1,150 to KES 1,250
 gas_refil_price_and_full_set = {
-    "pro-gas": {"refil": 1400, "full-set": 1900},
-    "men-gas": {"refil": 1300, "full-set": 1700},
-    "africa-gas": {"refil": 1200, "full-set": 1500},
-    "watu-gas": {"refil": 1000, "full-set": 1400},
+    "pro-gas": {"refil": 1250, "full-set": 1850},
+    "men-gas": {"refil": 1220, "full-set": 1750},
+    "africa-gas": {"refil": 1180, "full-set": 1650},
+    "watu-gas": {"refil": 1150, "full-set": 1550},
 }
 
 PACKAGE_ALIASES = {
@@ -35,10 +43,83 @@ PACKAGE_ALIASES = {
     "fullset": "full-set",
 }
 
-tickets = []
-tickets_lock = threading.Lock()
+VALID_TICKET_STATUSES = ("Pending", "Dispatched", "Delivered", "Cancelled")
+
+db_lock = threading.Lock()
 conversations = {}
 conversations_lock = threading.Lock()
+
+
+def get_db():
+    conn = sqlite3.connect(DB_PATH, timeout=10, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db():
+    with db_lock, get_db() as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS stock (
+                gas_name TEXT PRIMARY KEY,
+                status TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS tickets (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ticket_id TEXT UNIQUE NOT NULL,
+                gas_name TEXT NOT NULL,
+                package_type TEXT NOT NULL,
+                price INTEGER NOT NULL,
+                phone TEXT NOT NULL,
+                location TEXT NOT NULL,
+                status TEXT NOT NULL,
+                rider TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        for brand, status in DEFAULT_ORDER_GAS.items():
+            conn.execute(
+                "INSERT OR IGNORE INTO stock (gas_name, status) VALUES (?, ?)",
+                (brand, status),
+            )
+        conn.commit()
+
+
+init_db()
+
+
+def get_stock_map():
+    with db_lock, get_db() as conn:
+        rows = conn.execute("SELECT gas_name, status FROM stock").fetchall()
+    stock = dict(DEFAULT_ORDER_GAS)
+    for row in rows:
+        stock[row["gas_name"]] = row["status"]
+    return stock
+
+
+def set_stock_status(gas_name, status):
+    with db_lock, get_db() as conn:
+        conn.execute(
+            "INSERT INTO stock (gas_name, status) VALUES (?, ?) "
+            "ON CONFLICT(gas_name) DO UPDATE SET status = excluded.status",
+            (gas_name, status),
+        )
+        conn.commit()
+
+
+def check_manager_pin():
+    """If MANAGER_PIN is set in Render/env, require X-Manager-Pin header for manager actions."""
+    expected_pin = (os.getenv("MANAGER_PIN") or "").strip()
+    if not expected_pin:
+        return True
+    provided = (request.headers.get("X-Manager-Pin") or "").strip()
+    return provided == expected_pin
 
 
 def get_anthropic_client():
@@ -53,16 +134,14 @@ def normalize_gas_name(gas_name):
     if not raw:
         return ""
     slug = re.sub(r"[\s_]+", "-", raw)
-    if slug in order_gas:
+    if slug in DEFAULT_ORDER_GAS:
         return slug
-    # Handle inputs like "progas" -> "pro-gas"
     if slug.endswith("gas") and not slug.endswith("-gas"):
         hyphenated = f"{slug[:-3]}-gas"
-        if hyphenated in order_gas:
+        if hyphenated in DEFAULT_ORDER_GAS:
             return hyphenated
-    # Handle inputs like "pro" -> "pro-gas"
     with_suffix = f"{slug}-gas"
-    if with_suffix in order_gas:
+    if with_suffix in DEFAULT_ORDER_GAS:
         return with_suffix
     return slug
 
@@ -74,11 +153,12 @@ def normalize_package_type(package_type):
 
 def check_order_gas(gas_name):
     real_gas = normalize_gas_name(gas_name)
-    if real_gas in order_gas and order_gas[real_gas] == "available":
-        return f"{real_gas} is available. Would you like a refil or full-set?"
-    if real_gas in order_gas:
-        return f"{real_gas} is currently {order_gas[real_gas]}."
-    available = ", ".join(k for k, v in order_gas.items() if v == "available")
+    stock = get_stock_map()
+    if real_gas in stock and stock[real_gas] == "available":
+        return f"{real_gas} is available at Osongo Gas Deliveries. Would you like a refil or full-set?"
+    if real_gas in stock:
+        return f"{real_gas} is currently {stock[real_gas]}."
+    available = ", ".join(k for k, v in stock.items() if v == "available")
     return f"Ordered gas not available. Available options: {available}."
 
 
@@ -98,8 +178,9 @@ def create_ticket(gas_name, package_type, phone, location):
     pkg = normalize_package_type(package_type)
     clean_phone = str(phone or "").strip()
     clean_location = str(location or "").strip()
+    stock = get_stock_map()
 
-    if key not in gas_refil_price_and_full_set or order_gas.get(key) != "available":
+    if key not in gas_refil_price_and_full_set or stock.get(key) != "available":
         return {"error": "Invalid or unavailable gas brand"}
     if pkg not in ("refil", "full-set"):
         return {"error": "Invalid package type. Choose 'refil' or 'full-set'"}
@@ -108,6 +189,7 @@ def create_ticket(gas_name, package_type, phone, location):
     if not clean_location:
         return {"error": "Delivery location is required"}
 
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     ticket = {
         "ticket_id": f"TKT-{uuid.uuid4().hex[:6].upper()}",
         "gas_name": key,
@@ -116,10 +198,55 @@ def create_ticket(gas_name, package_type, phone, location):
         "phone": clean_phone,
         "location": clean_location,
         "status": "Pending",
+        "rider": "",
+        "created_at": now_iso,
+        "updated_at": now_iso,
     }
-    with tickets_lock:
-        tickets.append(ticket)
+    with db_lock, get_db() as conn:
+        conn.execute(
+            """
+            INSERT INTO tickets (
+                ticket_id, gas_name, package_type, price, phone, location, status, rider, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                ticket["ticket_id"],
+                ticket["gas_name"],
+                ticket["package_type"],
+                ticket["price"],
+                ticket["phone"],
+                ticket["location"],
+                ticket["status"],
+                ticket["rider"],
+                ticket["created_at"],
+                ticket["updated_at"],
+            ),
+        )
+        conn.commit()
     return ticket
+
+
+def list_all_tickets():
+    with db_lock, get_db() as conn:
+        rows = conn.execute(
+            """
+            SELECT ticket_id, gas_name, package_type, price, phone, location, status, rider, created_at, updated_at
+            FROM tickets
+            ORDER BY id ASC
+            """
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def clear_all_tickets():
+    with db_lock, get_db() as conn:
+        conn.execute("DELETE FROM tickets")
+        for brand, status in DEFAULT_ORDER_GAS.items():
+            conn.execute(
+                "INSERT OR REPLACE INTO stock (gas_name, status) VALUES (?, ?)",
+                (brand, status),
+            )
+        conn.commit()
 
 
 tools = [
@@ -175,8 +302,11 @@ tools = [
 ]
 
 system_prompt = (
-    "You are a warm, helpful assistant for Osongo Gas Refill. "
-    "Available gas brands are pro-gas, men-gas, africa-gas, and watu-gas. "
+    "You are a warm, helpful assistant for Osongo Gas Deliveries. "
+    "Available gas brands are pro-gas (refil KES 1250, full-set KES 1850), "
+    "men-gas (refil KES 1220, full-set KES 1750), "
+    "africa-gas (refil KES 1180, full-set KES 1650), and "
+    "watu-gas (refil KES 1150, full-set KES 1550). "
     "Help customers check gas availability, share refil and full-set prices, "
     "collect their gas choice, refil/full-set option, phone number, and delivery location, "
     "and call create_ticket only when all four details have been clearly provided."
@@ -201,7 +331,6 @@ def execute_tool(name, args):
 
 
 def sanitize_history(raw_history):
-    """Accept optional client-supplied [{"role": "user"|"assistant", "content": "..."}] history."""
     cleaned = []
     if not isinstance(raw_history, list):
         return cleaned
@@ -225,6 +354,13 @@ def home():
     return render_template("index.html")
 
 
+@app.route("/manager")
+@app.route("/admin")
+def manager_portal():
+    pin_required = bool((os.getenv("MANAGER_PIN") or "").strip())
+    return render_template("manager.html", pin_required=pin_required)
+
+
 @app.route("/api/gas", methods=["POST"])
 def api_gas():
     data = request.get_json(silent=True)
@@ -243,7 +379,7 @@ def api_gas():
                 {
                     "error": (
                         "ANTHROPIC_API_KEY is not configured. "
-                        "Add ANTHROPIC_API_KEY to your .env file or environment."
+                        "Add ANTHROPIC_API_KEY to your .env file or Render Environment."
                     )
                 }
             ),
@@ -312,7 +448,7 @@ def api_gas():
         if not reply and created_tickets:
             t = created_tickets[-1]
             reply = (
-                f"Your order ticket {t['ticket_id']} for {t['gas_name']} ({t['package_type']}) "
+                f"Your Osongo Gas Deliveries ticket {t['ticket_id']} for {t['gas_name']} ({t['package_type']}) "
                 f"at KES {t['price']} has been created and is {t['status']}."
             )
 
@@ -338,6 +474,42 @@ def api_gas():
         return jsonify({"error": f"AI service error: {exc.message}"}), 502
 
 
+@app.route("/api/catalog", methods=["GET"])
+def api_catalog():
+    stock = get_stock_map()
+    catalog = [
+        {
+            "id": key,
+            "status": stock.get(key, "unavailable"),
+            "refil_price": prices["refil"],
+            "full_set_price": prices["full-set"],
+        }
+        for key, prices in gas_refil_price_and_full_set.items()
+    ]
+    return jsonify(catalog)
+
+
+@app.route("/api/catalog/<gas_name>", methods=["PATCH"])
+def api_update_catalog_stock(gas_name):
+    if not check_manager_pin():
+        return jsonify({"error": "Invalid Manager PIN"}), 401
+
+    key = normalize_gas_name(gas_name)
+    if key not in DEFAULT_ORDER_GAS:
+        return jsonify({"error": "Unknown gas brand"}), 404
+
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        data = {}
+
+    new_status = str(data.get("status") or "").strip().lower()
+    if new_status not in ("available", "out of stock"):
+        return jsonify({"error": "Status must be 'available' or 'out of stock'"}), 400
+
+    set_stock_status(key, new_status)
+    return jsonify({"id": key, "status": new_status})
+
+
 @app.route("/api/ticket", methods=["POST"])
 def api_create_ticket():
     data = request.get_json(silent=True)
@@ -357,8 +529,67 @@ def api_create_ticket():
 
 @app.route("/api/tickets", methods=["GET"])
 def api_get_tickets():
-    with tickets_lock:
-        return jsonify(list(tickets))
+    return jsonify(list_all_tickets())
+
+
+@app.route("/api/ticket/<ticket_id>", methods=["PATCH"])
+def api_update_ticket(ticket_id):
+    if not check_manager_pin():
+        return jsonify({"error": "Invalid Manager PIN"}), 401
+
+    clean_id = str(ticket_id or "").strip().upper()
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        data = {}
+
+    new_status = data.get("status")
+    rider = data.get("rider")
+
+    if new_status is not None and new_status not in VALID_TICKET_STATUSES:
+        return (
+            jsonify(
+                {
+                    "error": f"Invalid status. Allowed: {', '.join(VALID_TICKET_STATUSES)}"
+                }
+            ),
+            400,
+        )
+
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    with db_lock, get_db() as conn:
+        existing = conn.execute(
+            "SELECT * FROM tickets WHERE ticket_id = ?", (clean_id,)
+        ).fetchone()
+        if not existing:
+            return jsonify({"error": "Ticket not found"}), 404
+
+        updated_status = new_status if new_status is not None else existing["status"]
+        updated_rider = rider.strip() if isinstance(rider, str) else existing["rider"]
+        conn.execute(
+            "UPDATE tickets SET status = ?, rider = ?, updated_at = ? WHERE ticket_id = ?",
+            (updated_status, updated_rider, now_iso, clean_id),
+        )
+        conn.commit()
+        updated = conn.execute(
+            "SELECT ticket_id, gas_name, package_type, price, phone, location, status, rider, created_at, updated_at "
+            "FROM tickets WHERE ticket_id = ?",
+            (clean_id,),
+        ).fetchone()
+    return jsonify(dict(updated))
+
+
+@app.route("/api/ticket/<ticket_id>", methods=["DELETE"])
+def api_delete_ticket(ticket_id):
+    if not check_manager_pin():
+        return jsonify({"error": "Invalid Manager PIN"}), 401
+
+    clean_id = str(ticket_id or "").strip().upper()
+    with db_lock, get_db() as conn:
+        cur = conn.execute("DELETE FROM tickets WHERE ticket_id = ?", (clean_id,))
+        conn.commit()
+        if cur.rowcount == 0:
+            return jsonify({"error": "Ticket not found"}), 404
+    return jsonify({"deleted": clean_id})
 
 
 if __name__ == "__main__":
